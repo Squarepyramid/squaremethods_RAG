@@ -6,31 +6,30 @@ Place this file at: app/services/import_equipment_master_data.py
 Parses an Excel workbook with up to two tabs and applies them to the
 database in one transaction, structural changes first, then equipment:
 
-  1. "Location Moves" (optional tab) -- explicit hierarchy
-     restructuring: move an existing location to a new parent, or
+  1. "Location Moves" (optional tab): explicit hierarchy
+     restructuring. Move an existing location to a new parent, or
      insert a new level directly above one. Processed first so the
      Equipment Hierarchy tab below sees the updated tree. This is
      deliberately explicit, not inferred from a changed path on an
-     equipment row -- moving a location moves its entire subtree
+     equipment row. Moving a location moves its entire subtree
      (every child location and every piece of equipment under it at
      any depth), so it needs its own unambiguous instruction rather
      than a guess based on a name that looks similar to something
      seen before.
 
-  2. "Equipment Hierarchy" (required tab) -- one row per equipment.
+  2. "Equipment Hierarchy" (required tab): one row per equipment.
      A row whose Reference Code already exists for this company is
      treated as an UPDATE (location, equipment type, name, notes),
-     not a duplicate to skip -- this is what lets a single piece of
+     not a duplicate to skip. This is what lets a single piece of
      equipment be repositioned by simply re-uploading it with a new
      location path. A row with a brand-new Reference Code is created.
 
 Skip-and-report throughout, not all-or-nothing: a row or move
-instruction with a problem (duplicate reference_code with no
-resolvable change, missing required field, a malformed location
-path, a path that can't be found) is skipped and reported, it does
-not block the rest of the file. Every row/instruction runs inside
-its own SAVEPOINT so an unexpected DB error on one only rolls back
-that one. Everything that succeeds across the whole file is
+instruction with a problem (missing required field, a path that
+can't be found, an unexpected DB error) is skipped and reported, it
+does not block the rest of the file. Every row/instruction runs
+inside its own SAVEPOINT so an unexpected DB error on one only rolls
+back that one. Everything that succeeds across the whole file is
 committed together at the end.
 
 Equipment Hierarchy tab shape: any number of leading "Location Name"
@@ -39,23 +38,27 @@ columns (depth is however many are present, not fixed), followed by
 "Notes".
 
 Location path rules (Equipment Hierarchy tab):
-  - Read location columns left to right. The first blank column
-    ends the path -- nothing after it is read.
+  - Read location columns left to right and collect the non-blank
+    values in order. A blank cell means that level does not exist
+    for this row and is skipped, so the path is collapsed rather
+    than treated as an error. For example
+    ["GLADSTONE PLANT", "C600", "", "C600 PROCESS DARK CHOCOLATE"]
+    becomes GLADSTONE PLANT > C600 > C600 PROCESS DARK CHOCOLATE.
   - Consecutive columns repeating the same name are a genuine
     multi-level chain (e.g. a plant, line, and station that all
     happen to be named "Mixing Line"), not a stop signal.
   - A blank path (all location columns empty) means the equipment
     has no location.
-  - A blank column followed by a filled one is a gap -- that row is
-    skipped and reported rather than guessed at.
   - The same name can appear in different branches or at different
     depths across rows and refers to different location nodes each
-    time -- identity is the full path (name + its parent chain),
+    time. Identity is the full path (name + its parent chain),
     never the name alone. Locations are resolved/created level by
     level, matched on (company_id, name, parent_location_id).
   - A location is only created if it is the ancestor of at least
     one equipment row; there is no separate "define an empty
     location" step in this format.
+  - Rows with a blank Equipment Name are treated as spacer/header
+    rows and ignored (the count is logged).
 
 Location Moves tab shape: "Action *" (Move | Insert Level),
 "Existing Location Path *" (a single ' > '-separated string, e.g.
@@ -82,7 +85,23 @@ EQUIPMENT_HEADERS = ["Equipment Name *", "Equipment Type Name *", "Reference Cod
 MOVE_HEADERS = ["Action *", "Existing Location Path *", "New Parent Path", "New Level Name"]
 
 
-# ── Excel parser ──────────────────────────────────────────────────────────────
+# ============================================================================
+# Excel parser
+# ============================================================================
+
+def _cell_text(value) -> str:
+    """
+    Normalizes any cell value to a stripped string. Whole-number
+    floats (Excel often stores 10040158 as 10040158.0) are rendered
+    without the trailing '.0' so reference codes match what is
+    already in the database.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
 
 def _detect_columns(header_row: tuple) -> dict:
     """
@@ -129,90 +148,76 @@ def parse_excel(file_bytes: bytes) -> list[dict]:
         "reference_code": str,
         "notes": str | None,
         "row_number": int,  # 1-indexed Excel row, for error messages
+        "parse_error": None,
     }
     """
     wb = load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
 
-    if SHEET_NAME not in wb.sheetnames:
-        raise ValueError(f"Missing required tab '{SHEET_NAME}' in uploaded file.")
+    try:
+        if SHEET_NAME not in wb.sheetnames:
+            raise ValueError(f"Missing required tab '{SHEET_NAME}' in uploaded file.")
 
-    ws = wb[SHEET_NAME]
-    rows_iter = ws.iter_rows(values_only=True)
-    header_row = next(rows_iter, None)
-    if header_row is None:
-        raise ValueError(f"'{SHEET_NAME}' tab is empty.")
+        ws = wb[SHEET_NAME]
+        rows_iter = ws.iter_rows(values_only=True)
+        header_row = next(rows_iter, None)
+        if header_row is None:
+            raise ValueError(f"'{SHEET_NAME}' tab is empty.")
 
-    layout = _detect_columns(header_row)
-    n_loc = layout["n_location_cols"]
-    idx = layout["equipment_col_idx"]
+        layout = _detect_columns(header_row)
+        n_loc = layout["n_location_cols"]
+        idx = layout["equipment_col_idx"]
 
-    equipment = []
-    for row_number, row in enumerate(rows_iter, start=2):
-        if not any(cell for cell in row if cell is not None):
-            continue
+        # Read-only mode can return rows shorter than the header, so
+        # every row is padded to the widest column we will index.
+        needed_width = max(n_loc, max(idx.values()) + 1)
 
-        name = row[idx["Equipment Name *"]]
-        name = str(name).strip() if name is not None else ""
-        if not name:
-            continue
+        equipment = []
+        ignored_blank_name = 0
 
-        # Build the location path: stop at the first blank column.
-        # Flag (rather than silently guess at) any non-blank value
-        # appearing after a blank, since that indicates a gap the
-        # user likely didn't intend.
-        path = []
-        hit_blank = False
-        gap_found = False
-        for c in range(n_loc):
-            val = row[c] if c < len(row) else None
-            val = str(val).strip() if val is not None else ""
-            if val:
-                if hit_blank:
-                    gap_found = True
-                else:
+        for row_number, row in enumerate(rows_iter, start=2):
+            row = tuple(row)
+            if len(row) < needed_width:
+                row = row + (None,) * (needed_width - len(row))
+
+            if not any(cell for cell in row if cell is not None):
+                continue
+
+            name = _cell_text(row[idx["Equipment Name *"]])
+            if not name:
+                ignored_blank_name += 1
+                continue
+
+            # Build the location path from non-blank cells only. A blank
+            # cell means "this level doesn't exist for this row", so the
+            # remaining values collapse into a shorter path.
+            path = []
+            for c in range(n_loc):
+                val = _cell_text(row[c])
+                if val:
                     path.append(val)
-            else:
-                hit_blank = True
 
-        if gap_found:
             equipment.append({
-                "path": [],
+                "path": path,
                 "equipment_name": name,
-                "type_name": "",
-                "reference_code": "",
-                "notes": None,
+                "type_name": _cell_text(row[idx["Equipment Type Name *"]]),
+                "reference_code": _cell_text(row[idx["Reference Code *"]]),
+                "notes": _cell_text(row[idx["Notes"]]) or None,
                 "row_number": row_number,
-                "parse_error": (
-                    "location path has a blank column followed by a filled one. "
-                    "Fill location columns left to right with no gaps."
-                ),
+                "parse_error": None,
             })
-            continue
+    finally:
+        wb.close()
 
-        type_name = row[idx["Equipment Type Name *"]]
-        type_name = str(type_name).strip() if type_name is not None else ""
-
-        reference_code = row[idx["Reference Code *"]]
-        reference_code = str(reference_code).strip() if reference_code is not None else ""
-
-        notes = row[idx["Notes"]] if idx["Notes"] < len(row) else None
-        notes = str(notes).strip() if notes is not None else None
-
-        equipment.append({
-            "path": path,
-            "equipment_name": name,
-            "type_name": type_name,
-            "reference_code": reference_code,
-            "notes": notes,
-            "row_number": row_number,
-            "parse_error": None,
-        })
-
-    log.info(f"Parsed {len(equipment)} equipment rows ({n_loc} location columns detected)")
+    log.info(
+        f"Parsed {len(equipment)} equipment rows ({n_loc} location columns detected); "
+        f"ignored {ignored_blank_name} rows with a blank Equipment Name"
+    )
     return equipment
 
 
-# ── Location Moves parser (optional tab) ──────────────────────────────────────
+# ============================================================================
+# Location Moves parser (optional tab)
+# ============================================================================
 
 def _split_path(raw: object) -> list[str]:
     if raw is None:
@@ -233,16 +238,19 @@ def parse_location_moves(file_bytes: bytes) -> list[dict]:
         "new_level_name": str | None,      # used for "insert_level"
         "row_number": int,
     }
-    Returns [] if the tab isn't present -- it's optional, most
+    Returns [] if the tab isn't present. It's optional, most
     imports are pure equipment additions with no restructuring.
     """
     wb = load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
 
-    if SHEET_NAME_MOVES not in wb.sheetnames:
-        return []
+    try:
+        if SHEET_NAME_MOVES not in wb.sheetnames:
+            return []
 
-    ws = wb[SHEET_NAME_MOVES]
-    all_rows = list(ws.iter_rows(values_only=True))
+        ws = wb[SHEET_NAME_MOVES]
+        all_rows = [tuple(r) for r in ws.iter_rows(values_only=True)]
+    finally:
+        wb.close()
 
     header_row_idx = None
     for i, row in enumerate(all_rows):
@@ -265,9 +273,14 @@ def parse_location_moves(file_bytes: bytes) -> list[dict]:
             raise ValueError(f"Missing required column '{name}' in Location Moves tab.")
         idx[name] = headers.index(name)
 
+    needed_width = max(idx.values()) + 1
+
     moves = []
     for offset, row in enumerate(data_rows):
         row_number = data_row_offset + offset
+        if len(row) < needed_width:
+            row = row + (None,) * (needed_width - len(row))
+
         if not any(cell for cell in row if cell is not None):
             continue
 
@@ -292,9 +305,8 @@ def parse_location_moves(file_bytes: bytes) -> list[dict]:
             continue
 
         existing_path = _split_path(row[idx["Existing Location Path *"]])
-        new_parent_path = _split_path(row[idx["New Parent Path"]]) if idx["New Parent Path"] < len(row) else []
-        new_level_name_raw = row[idx["New Level Name"]] if idx["New Level Name"] < len(row) else None
-        new_level_name = str(new_level_name_raw).strip() if new_level_name_raw is not None else ""
+        new_parent_path = _split_path(row[idx["New Parent Path"]])
+        new_level_name = _cell_text(row[idx["New Level Name"]])
 
         moves.append({
             "action": action,
@@ -312,7 +324,7 @@ def parse_location_moves(file_bytes: bytes) -> list[dict]:
 def apply_location_moves(conn, moves: list[dict], company_id: str) -> dict:
     """
     Applies each Location Moves instruction inside its own SAVEPOINT,
-    skipping (not aborting) any instruction with a problem -- an
+    skipping (not aborting) any instruction with a problem: an
     unrecognized action, a missing path, or a path that can't be
     found. Everything that succeeds is left in place for the
     Equipment Hierarchy tab to build on afterward.
@@ -362,13 +374,15 @@ def apply_location_moves(conn, moves: list[dict], company_id: str) -> dict:
     return {"applied": applied, "skipped": skipped}
 
 
-# ── Row-level checks (used per-row inside save_equipment, not import-blocking) ─
+# ============================================================================
+# Row-level checks (used per-row inside save_equipment, not import-blocking)
+# ============================================================================
 
 def row_issue(e: dict) -> Optional[str]:
     """
     Returns a human-readable reason this row can't be processed at
     all (skip, regardless of insert vs update), or None if it's fine.
-    A pre-existing reference_code is NOT a skip reason on its own --
+    A pre-existing reference_code is NOT a skip reason on its own;
     that's handled as an update in save_equipment.
     """
     if e.get("parse_error"):
@@ -382,7 +396,9 @@ def row_issue(e: dict) -> Optional[str]:
     return None
 
 
-# ── DB helpers ────────────────────────────────────────────────────────────────
+# ============================================================================
+# DB helpers
+# ============================================================================
 
 def resolve_location_path(conn, path: list[str], company_id: str, cache: dict) -> Optional[str]:
     """
@@ -486,8 +502,8 @@ def resolve_or_create_equipment_type(conn, type_name: str, company_id: str, type
 def save_equipment(conn, equipment: list[dict], company_id: str) -> dict:
     """
     Resolves each row's location path and equipment type, then either
-    inserts a new equipment row or -- if its Reference Code already
-    exists for this company -- updates that existing row's location,
+    inserts a new equipment row or, if its Reference Code already
+    exists for this company, updates that existing row's location,
     type, name, and notes. This is what lets a single piece of
     equipment be repositioned by simply re-uploading it with a new
     location path, without touching anything else in the hierarchy.
@@ -506,7 +522,11 @@ def save_equipment(conn, equipment: list[dict], company_id: str) -> dict:
             "SELECT id, reference_code FROM equipment WHERE company_id = %s::uuid",
             (company_id,),
         )
-        existing_by_ref_code = {row["reference_code"]: str(row["id"]) for row in cur.fetchall()}
+        existing_by_ref_code = {
+            str(row["reference_code"]).strip(): str(row["id"])
+            for row in cur.fetchall()
+            if row["reference_code"] is not None
+        }
 
     location_cache: dict = {}
     type_id_map: dict = {}
@@ -591,6 +611,14 @@ def save_equipment(conn, equipment: list[dict], company_id: str) -> dict:
         except Exception as row_err:
             with conn.cursor() as cur:
                 cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+
+            # The rollback undid any location/type rows this row created,
+            # but the in-memory caches still point at them. Clear the
+            # caches so later rows re-resolve against what really exists
+            # instead of failing on a foreign key to a rolled-back id.
+            location_cache.clear()
+            type_id_map.clear()
+
             log.warning(f"Row {e['row_number']} failed and was skipped: {row_err}")
             skipped.append({
                 "row_number": e["row_number"],
@@ -606,18 +634,21 @@ def save_equipment(conn, equipment: list[dict], company_id: str) -> dict:
     return {"created": created, "updated": updated, "skipped": skipped}
 
 
-# ── Main entry point ──────────────────────────────────────────────────────────
+# ============================================================================
+# Main entry point
+# ============================================================================
 
 def ingest(file_bytes: bytes, company_id: str, created_by: str) -> dict:
     """
     Full import pipeline called from the FastAPI endpoint.
-    1. Parse and apply "Location Moves" (optional tab) -- explicit
+    1. Parse and apply "Location Moves" (optional tab): explicit
        restructuring, processed first so the hierarchy is in its
        final shape before equipment is resolved against it
-    2. Parse the "Equipment Hierarchy" tab (dynamic location depth)
+    2. Parse the "Equipment Hierarchy" tab (dynamic location depth,
+       blank location cells collapsed)
     3. Resolve/create each row's location path and equipment type,
        then insert new equipment or update existing equipment
-       (matched by Reference Code) -- skipping any row/instruction
+       (matched by Reference Code), skipping any row/instruction
        with a problem rather than aborting the whole file
     4. Commit everything that succeeded as one transaction
     """
